@@ -4,6 +4,7 @@
     const viewerSelector = '[data-lhcontainer], [data-viewer-type], [data-sci][aria-hidden="false"]';
     const imageMetadata = /"([\w:-]{4,})"\s*,\s*\[\s*("(?:[^"\\]|\\.)*")\s*,\s*\d+\s*,\s*\d+\s*\]\s*,\s*\[\s*("(?:[^"\\]|\\.)*")\s*,\s*\d+\s*,\s*\d+\s*\]/g;
     const metadata = new Map();
+    const previewURLs = new Map();
     const scannedScripts = new WeakMap();
     let activeToken;
     let observer;
@@ -41,7 +42,14 @@
                 } catch { continue; }
                 if (!originalURL(original) || thumb === original) continue;
                 metadata.set(match[1], original);
-                if (thumbnailKey(thumb)) metadata.set(thumbnailKey(thumb), original);
+                const key = thumbnailKey(thumb);
+                if (key) {
+                    previewURLs.set(match[1], thumb);
+                    previewURLs.set(key, thumb);
+                    if (key.startsWith('tbn:')) previewURLs.set(key.slice(4), thumb);
+                }
+                if (key) metadata.set(key, original);
+                if (key?.startsWith('tbn:')) metadata.set(key.slice(4), original);
             }
         }
 
@@ -66,7 +74,7 @@
         const anchor = img.closest('a[href]');
         const destination = anchor && URL.canParse(anchor.href, document.baseURI)
             ? new URL(anchor.href, document.baseURI) : null;
-        const href = destination?.pathname === '/url' && destination.hostname === location.hostname
+        const href = googleResultRedirect(anchor)
             ? destination.searchParams.get('url') || destination.searchParams.get('q')
             : destination?.href;
         for (const value of [annotated, params?.get('imgrefurl'), href]) {
@@ -84,7 +92,7 @@
             !(img.src === src && img.naturalWidth === 1 && img.naturalHeight === 1));
         const thumbKey = sources.map(thumbnailKey).find(Boolean);
         const anchor = img.closest('a[href]');
-        const redirectCard = thumbKey && googleResultRedirect(anchor) ? anchor : null;
+        const redirectCard = (thumbKey || inline) && googleResultRedirect(anchor) ? anchor : null;
         const card = img.closest('[data-docid][data-lpage]') || img.closest(cardSelector) || redirectCard;
         const thumb = inline || sources.find(src => thumbnailKey(src)) || sources.find(originalURL);
 
@@ -104,13 +112,26 @@
             ...originalAttributes.map(name => img.getAttribute(name) || card?.getAttribute(name))
         ].find(originalURL);
         const original = direct || metadata.get(thumbnailID) || metadata.get(thumbKey) ||
+            (thumbKey?.startsWith('tbn:') && metadata.get(thumbKey.slice(4))) ||
             metadata.get(documentID) || sources.find(src => src !== thumb && originalURL(src));
 
+        // The inline placeholder and Google's linked thumbnail can have
+        // different resolutions. Keep both, even if the publisher URL fails.
+        const alternatives = new Set();
+        const add = url => {
+            if (url && url !== thumb && url !== original && /^https?:\/\//i.test(url)) alternatives.add(url);
+        };
+        for (const id of [thumbnailID, thumbKey, documentID]) add(previewURLs.get(id));
+        for (const url of sources) if (thumbnailKey(url)) add(url);
+        for (const entry of (img.srcset || img.getAttribute('data-srcset') || '').split(',')) {
+            add(entry.trim().split(/\s+/)[0]);
+        }
         return {
-            id: thumbnailID || documentID || thumbKey || thumb.slice(0, 512),
+            id: thumbnailID || documentID || thumbKey || (thumb.length + ':' + thumb.slice(-128)),
             title: img.alt.trim(),
             thumbnail: thumb,
             original: original || null,
+            alternatives: [...alternatives].slice(0, 3),
             sourcePage: sourcePage(img, card, params)
         };
     }
@@ -150,7 +171,7 @@
             !!document.querySelector('#captcha-form, form[action*="/sorry/"]');
         const results = challenge ? [] : collect();
         publish(results, challenge);
-        if (results.some(result => !result.original)) {
+        if (results.some(result => !result.original || !result.alternatives.length)) {
             indexOriginals();
             publish(collect(), false);
         }
@@ -210,6 +231,10 @@
     }
 
     function appendLoadedPreview(urls, img, context) {
+        if (img !== context.tile && img.complete && img.naturalWidth * img.naturalHeight >
+            context.thumbnailPixels * 1.3 && !img.closest('[aria-hidden="true"]')) {
+            context.photos.add(img);
+        }
         for (const source of [img.getAttribute('data-src'), img.src, img.currentSrc]) {
             const url = absoluteImageSource(source);
             if (url) urls.add(url);
@@ -231,6 +256,7 @@
     }
 
     function largerImages(context) {
+        context.photos = new Set();
         const urls = new Set();
         const sameSourceLinks = new Set();
         const selectedIDs = context.ids;
@@ -265,32 +291,84 @@
                 !link.href.includes('/imgres') && link.querySelector('img'));
             const photo = main?.querySelector('img');
             if (photo) appendLoadedPreview(urls, photo, context);
+            // Only offer unlinked viewer images for visual matching, never
+            // treat their URLs as trusted originals for the full-screen view.
+            else for (const img of panel.querySelectorAll('img')) {
+                if (img !== context.tile && img.complete &&
+                    img.naturalWidth * img.naturalHeight > context.thumbnailPixels * 1.3) context.photos.add(img);
+            }
         }
         const activePreview = selectedInPreview(selectedIDs);
         const selectedLargeImage = 'img#irc_mi, img.sFlh5c, img.n3VNCb, img.r48jcc, [role="dialog"] img';
         for (const img of document.querySelectorAll(selectedLargeImage)) {
             const url = img.currentSrc || img.src;
-            if (!url || context.existingImages.get(img) === url) continue;
+            if (!url) continue;
             const container = img.closest('[data-tbnid], [data-docid], [data-id]');
             const id = container?.getAttribute('data-tbnid') || container?.getAttribute('data-docid') ||
                 container?.getAttribute('data-id');
             const primaryPhoto = img.matches('img#irc_mi, img.sFlh5c, img.n3VNCb, img.r48jcc');
             if (!selectedIDs.has(id) && !(primaryPhoto && activePreview)) continue;
+            if (context.existingImages.get(img) === url && !selectedIDs.has(id)) continue;
             appendLoadedPreview(urls, img, context);
         }
         return [...urls];
     }
 
-    window.fastPullDetail = (token, id, thumb) => {
+    // Read only the image belonging to the active result. A remote image can
+    // be visible in WebKit even if a second download of its URL would fail.
+    window.fastPullFrame = (token, id, request) => {
+        if (token !== activeToken || detailSelection?.id !== id) return null;
+        const context = detailSelection.context;
+        const photos = [...context.photos].sort((a, b) =>
+            b.naturalWidth * b.naturalHeight - a.naturalWidth * a.naturalHeight);
+        for (const img of photos) {
+            const src = img.currentSrc || img.src;
+            const w = img.naturalWidth, h = img.naturalHeight;
+            if (!src || !img.isConnected || img.closest('[aria-hidden="true"]') || w * h > 32000000) continue;
+            let {x, y, width, height} = img.getBoundingClientRect();
+            if (width < 80 || height < 80) continue;
+            const style = getComputedStyle(img);
+            if (style.visibility !== 'visible' || Number(style.opacity) < 0.98) continue;
+            if (style.objectFit === 'contain' && style.objectPosition === '50% 50%') {
+                const scale = Math.min(width / w, height / h);
+                x += (width - w * scale) / 2;
+                y += (height - h * scale) / 2;
+                width = w * scale;
+                height = h * scale;
+            }
+            if (Math.abs(Math.log(width * h / (height * w))) > 0.03) continue;
+            if (context.captureRequest !== request) {
+                context.captureRequest = request;
+                context.captured = new Map();
+            }
+            if (context.captured.size >= 5 || context.captured.get(src) >= width * height * 0.95) continue;
+            const inline = /^data:image\/(jpeg|png|webp|gif);base64,/i.test(src) && src.length < 6000000;
+            if (!inline) {
+                if (x < 0 || y < 0 || x + width > innerWidth || y + height > innerHeight) continue;
+                // Wait for overlapping menus, loading indicators and animations to clear.
+                const points = [0.1, 0.5, 0.9];
+                if (!points.every(u => points.every(v =>
+                    document.elementFromPoint(x + u * width, y + v * height) === img))) continue;
+            }
+            context.captured.set(src, width * height);
+            return inline ? { inline: src } : { x, y, width, height, naturalWidth: w };
+        }
+        return null;
+    };
+
+    window.fastPullDetail = (token, id, thumb, browsing = false) => {
         if (token !== activeToken) return [];
         if (detailSelection?.id !== id) {
             const match = resultTiles.get(id) || [...resultTiles.values()].find(entry => entry.result.thumbnail === thumb);
             if (!match) return [];
-            detailSelection = { id, context: photoContext(match.img, match.result) };
             const card = match.img.closest('[data-docid], [data-tbnid]');
-            const control = match.img.closest('button, [role="button"]') ||
-                card?.querySelector('[role="button"], button') || match.img;
-            control.click();
+            const control = match.img.closest('button, [role="button"]') || match.img;
+            // A basic results page links straight to the publisher. Never
+            // follow that link or click a nearby menu while browsing the grid.
+            if (browsing && (!card || !match.img.isConnected || control.closest('a[href], form'))) return null;
+            if (browsing && resultTiles.size < 6 && document.readyState !== 'complete') return [];
+            detailSelection = { id, context: photoContext(match.img, match.result) };
+            if (!selectedInPreview(detailSelection.context.ids)) control.click();
         }
         indexOriginals();
         return largerImages(detailSelection.context);

@@ -2,8 +2,50 @@ import AppKit
 import CoreGraphics
 
 struct SourceImages {
+    // A post's social preview can be a square crop that loses the caption.
+    // Use the public media redirect so the CDN supplies a current, signed URL.
+    static func instagramMedia(for page: URL) -> [URL] {
+        guard let host = page.host?.lowercased(),
+              ["instagram.com", "www.instagram.com", "m.instagram.com"].contains(host),
+              ["https", "http"].contains(page.scheme), page.user == nil, page.password == nil,
+              page.port == nil else { return [] }
+        let path = page.path.split(separator: "/")
+        guard (2...3).contains(path.count), ["p", "reel", "tv"].contains(path[path.count - 2]),
+              let code = path.last, code.wholeMatch(of: #/[A-Za-z0-9_-]{5,32}/#) != nil else { return [] }
+        return ["l", "m"].compactMap { URL(string: "https://www.instagram.com/p/\(code)/media/?size=\($0)") }
+    }
+
+    static func instagramEmbed(for page: URL) -> URL? {
+        guard !instagramMedia(for: page).isEmpty else { return nil }
+        return URL(string: "https://www.instagram.com/p/\(page.lastPathComponent)/embed/captioned/")
+    }
+
+    // The embedded post has its own CDN renditions. The ordinary social
+    // preview can be cropped, and /media/ can fail independently of these.
+    private static func instagramPhotos(in tag: String, relativeTo base: URL) -> [URL] {
+        let attrs = readAttributes(tag)
+        guard attrs["class"]?.split(whereSeparator: \.isWhitespace).contains("EmbeddedMediaImage") == true,
+              let main = imageURL(attrs["src"], relativeTo: base),
+              main.scheme == "https", let host = main.host,
+              host.hasSuffix(".cdninstagram.com") || host.hasSuffix(".fbcdn.net") else { return [] }
+        var sizes: [(URL, Int)] = []
+        for entry in attrs["srcset"]?.split(separator: ",") ?? [] {
+            let parts = entry.split(whereSeparator: \.isWhitespace)
+            guard parts.count == 2, parts[1].hasSuffix("w"), let width = Int(parts[1].dropLast()),
+                  let url = imageURL(String(parts[0]), relativeTo: base),
+                  url != main, url.scheme == "https", url.host == host, url.path == main.path,
+                  url.query?.hasPrefix("stp=c") != true else { continue }
+            sizes.append((url, width))
+        }
+        return [main] + sizes.sorted { $0.1 > $1.1 }.prefix(2).map(\.0)
+    }
+
     private static let imageTags = try! NSRegularExpression(
         pattern: #"<(?:meta|link|img|video|source|a)\b(?:[^"'<>]|"[^"]*"|'[^']*')*>"#,
+        options: [.caseInsensitive]
+    )
+    private static let redditPostTags = try! NSRegularExpression(
+        pattern: #"<(?:shreddit-screenview-data|shreddit-post)\b(?:[^"'<>]|"[^"]*"|'[^']*')*>"#,
         options: [.caseInsensitive]
     )
     private static let attributes = try! NSRegularExpression(
@@ -14,11 +56,46 @@ struct SourceImages {
 
     static func candidates(at page: URL, session: URLSession,
                            earlyImages: (@MainActor ([URL]) -> Void)? = nil) async -> Result<[URL], ImageAccessError> {
+        guard let scheme = page.scheme, ["http", "https"].contains(scheme),
+              page.user == nil, page.password == nil else { return .failure(.invalidImage) }
+        // The normal post can be a script-only shell. The public embed carries
+        // the post's media URL even when no Open Graph tags are present.
+        if let embed = redditEmbed(for: page) {
+            let result = await readPage(embed, session: session, earlyImages: earlyImages)
+            if case .success(let urls) = result, !urls.isEmpty { return result }
+            guard !Task.isCancelled else { return result }
+            let fallback = await readPage(page, session: session, earlyImages: earlyImages)
+            if case .success(let urls) = fallback, urls.isEmpty { return result }
+            return fallback
+        }
+        return await readPage(page, session: session, earlyImages: earlyImages)
+    }
+
+    private static func readPage(_ page: URL, session: URLSession,
+                                 earlyImages: (@MainActor ([URL]) -> Void)?) async -> Result<[URL], ImageAccessError> {
         if imageExtensions.contains(page.pathExtension.lowercased()) { return .success([page]) }
-        guard let scheme = page.scheme, ["http", "https"].contains(scheme) else { return .failure(.invalidImage) }
         do {
             let (bytes, response) = try await session.bytes(from: page)
             guard let http = response as? HTTPURLResponse else { return .failure(.invalidImage) }
+            let finalPage = http.url ?? page
+            let isEmbed = page.host == "www.instagram.com" && page.path.hasSuffix("/embed/captioned")
+            if !isEmbed && instagramMedia(for: page).isEmpty {
+                let media = instagramMedia(for: finalPage)
+                if let embed = instagramEmbed(for: finalPage) {
+                    await earlyImages?(media)
+                    if case .success(let urls) = await readPage(embed, session: session, earlyImages: nil) {
+                        return .success(urls + media)
+                    }
+                    return .success(media)
+                }
+            }
+            // Google sometimes returns an opaque /url link. Once it resolves
+            // we can recognize the Reddit post even on a non-HTML response.
+            if redditEmbed(for: page) == nil, page.host != "embed.reddit.com",
+               let embed = redditEmbed(for: finalPage) {
+                let result = await readPage(embed, session: session, earlyImages: earlyImages)
+                if case .success(let urls) = result, !urls.isEmpty { return result }
+            }
             guard 200..<300 ~= http.statusCode else {
                 return .failure(.http(http.statusCode, host: http.url?.host))
             }
@@ -26,20 +103,31 @@ struct SourceImages {
             guard http.mimeType == "text/html" || http.mimeType == "application/xhtml+xml" else {
                 return .success([])
             }
-            let finalPage = http.url ?? page
             var data: [UInt8] = []
             data.reserveCapacity(min(1_500_000, max(32_768, Int(http.expectedContentLength))))
             var tagStart = 0
-            var scanning = earlyImages != nil
+            var scanning = earlyImages != nil && !isEmbed
+            var scanPost = earlyImages != nil && finalPage.host == "embed.reddit.com"
             for try await byte in bytes {
                 data.append(byte)
-                if scanning {
+                if scanning || scanPost || isEmbed {
                     if byte == 60 { tagStart = data.count - 1 } // <
                     if byte == 62 { // >
                         let tag = data[tagStart...]
                         let prefix = String(decoding: tag.prefix(7), as: UTF8.self).lowercased()
+                        if isEmbed && prefix.hasPrefix("<img") {
+                            let urls = instagramPhotos(in: String(decoding: tag, as: UTF8.self), relativeTo: finalPage)
+                            if !urls.isEmpty { return .success(urls) }
+                        }
                         if prefix == "</head>" || prefix.hasPrefix("<body") { scanning = false }
-                        if prefix.hasPrefix("<meta") || prefix.hasPrefix("<link") {
+                        if scanPost && prefix == "<shredd" {
+                            let urls = redditOriginals(in: String(decoding: tag, as: UTF8.self), relativeTo: finalPage)
+                            if !urls.isEmpty {
+                                await earlyImages?(urls)
+                                scanPost = false
+                            }
+                        }
+                        if scanning && (prefix.hasPrefix("<meta") || prefix.hasPrefix("<link")) {
                             let urls = candidates(in: String(decoding: tag, as: UTF8.self), relativeTo: finalPage)
                             if !urls.isEmpty {
                                 await earlyImages?(urls)
@@ -51,22 +139,21 @@ struct SourceImages {
                 if data.count.isMultiple(of: 8192) { try Task.checkCancellation() }
                 if data.count >= 1_500_000 { break }
             }
+            if isEmbed { return .success([]) }
             let images = candidates(in: String(decoding: data, as: UTF8.self), relativeTo: finalPage)
-            if images.isEmpty, let embed = redditEmbed(for: finalPage) {
-                return await candidates(at: embed, session: session, earlyImages: earlyImages)
-            }
             return .success(images)
         } catch {
             if (error as? URLError)?.code == .appTransportSecurityRequiresSecureConnection,
                let secureURL = ImageFile.secureURL(for: page) {
-                return await candidates(at: secureURL, session: session, earlyImages: earlyImages)
+                return await readPage(secureURL, session: session, earlyImages: earlyImages)
             }
             return .failure(ImageFile.connectionError(error, for: page))
         }
     }
 
     private static func redditEmbed(for page: URL) -> URL? {
-        guard let host = page.host, ["reddit.com", "www.reddit.com"].contains(host),
+        guard let host = page.host, ["reddit.com", "www.reddit.com", "old.reddit.com"].contains(host),
+              page.user == nil, page.password == nil,
               page.path.hasPrefix("/r/"), page.path.contains("/comments/"),
               var parts = URLComponents(url: page, resolvingAgainstBaseURL: false)
         else { return nil }
@@ -76,6 +163,32 @@ struct SourceImages {
         parts.query = nil
         parts.fragment = nil
         return parts.url
+    }
+
+    private static func redditOriginals(in html: String, relativeTo base: URL) -> [URL] {
+        let path = base.pathComponents
+        guard let index = path.firstIndex(of: "comments"), path.indices.contains(index + 1) else { return [] }
+        let postID = "t3_" + path[index + 1]
+        let text = html as NSString
+        var originals: [URL] = []
+        for match in redditPostTags.matches(in: html, range: NSRange(location: 0, length: text.length)).prefix(12) {
+            let attrs = readAttributes(text.substring(with: match.range))
+            let raw: String?
+            if let data = attrs["data"] {
+                let json = data.replacingOccurrences(of: "&quot;", with: "\"")
+                guard let object = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any],
+                      let post = object["post"] as? [String: Any], post["id"] as? String == postID else { continue }
+                raw = post["url"] as? String
+            } else {
+                guard attrs["id"] == postID else { continue }
+                raw = attrs["content-href"]
+            }
+            if let url = imageURL(raw, relativeTo: base), url.host == "i.redd.it", url.scheme == "https",
+               imageExtensions.contains(url.pathExtension.lowercased()) {
+                originals.append(url)
+            }
+        }
+        return originals
     }
 
     static func candidates(in html: String, relativeTo base: URL) -> [URL] {
@@ -117,7 +230,14 @@ struct SourceImages {
             }
         }
         var seen: Set<URL> = []
-        let ranked = advertised + responsive.sorted { $0.width > $1.width }.map(\.url) + linked + images
+        var ranked = advertised + responsive.sorted { $0.width > $1.width }.map(\.url) + linked + images
+        if base.host == "embed.reddit.com" || redditEmbed(for: base) != nil {
+            let originals = redditOriginals(in: html, relativeTo: base)
+            // Don't waste image checks on community icons or tracking pixels.
+            ranked = originals + ranked.filter { url in
+                url.host != "styles.redditmedia.com" && url.host != "id.rlcdn.com"
+            }
+        }
         return Array(ranked.filter { seen.insert($0).inserted }.prefix(9))
     }
 
@@ -186,7 +306,9 @@ struct ImageSignature {
         let width = Double(bitmap.width)
         let height = Double(bitmap.height)
         let candidateAspect = width / height
-        if abs(log(aspect / candidateAspect)) < 0.13,
+        // A few pixels of thumbnail rounding are normal. A wider difference
+        // must show that the candidate contains the entire reference frame.
+        if abs(log(aspect / candidateAspect)) < 0.025,
            let signature = ImageSignature(bitmap), matches(signature) {
             return .sameFrame
         }
@@ -194,7 +316,7 @@ struct ImageSignature {
         let cropWidth = min(width, height * aspect)
         let cropHeight = min(height, width / aspect)
         let fraction = (cropWidth * cropHeight) / (width * height)
-        guard (0.35..<0.94).contains(fraction) else { return nil }
+        guard (0.30..<0.98).contains(fraction) else { return nil }
         for position in [0.5, 0.25, 0.75, 0.0, 1.0] {
             let cropRect = CGRect(x: (width - cropWidth) * position,
                                   y: (height - cropHeight) * position,

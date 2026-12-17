@@ -3,6 +3,14 @@ import SwiftUI
 
 // A single item supports both file drop targets and image-only editors.
 enum MemeExport {
+    // Share the rendition directly, without writing GIPHY content to disk.
+    static func gif(_ frame: GiphyPlayback.Frame, url: URL) -> NSPasteboardItem {
+        let item = NSPasteboardItem()
+        item.setData(frame.data, forType: NSPasteboard.PasteboardType("com.compuserve.gif"))
+        item.setString(url.absoluteString, forType: .URL)
+        return item
+    }
+
     static func item(for image: NSImage) -> NSPasteboardItem? {
         guard let bitmap = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
               let png = NSBitmapImageRep(cgImage: bitmap).representation(using: .png, properties: [:])
@@ -60,8 +68,18 @@ struct MemeDrag: NSViewRepresentable {
             let point = event.locationInWindow
             guard hypot(point.x - start.x, point.y - start.y) >= 4 else { return }
             self.start = nil
-            guard let image = card.model.pictures.bestImage(for: card.meme) ?? card.image,
-                  let writer = MemeExport.item(for: image) else { return }
+            let image: NSImage
+            let writer: NSPasteboardItem
+            if let gif = card.model.gifs[card.meme.id] {
+                guard let frame = gif.current else { return }
+                image = frame.image
+                writer = MemeExport.gif(frame, url: card.meme.original ?? card.meme.thumbnail)
+            } else {
+                guard let best = card.model.pictures.bestImage(for: card.meme) ?? card.image,
+                      let png = MemeExport.item(for: best) else { return }
+                image = best
+                writer = png
+            }
             let item = NSDraggingItem(pasteboardWriter: writer)
             let size = image.pixelSize
             let scale = min(146 / size.width, 96 / size.height)
